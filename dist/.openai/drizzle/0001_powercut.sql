@@ -1,0 +1,47 @@
+CREATE TABLE residents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  unit TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  phone TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'Active'
+);
+
+CREATE TABLE outages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  date TEXT NOT NULL,
+  off TEXT NOT NULL,
+  back TEXT NOT NULL,
+  generator INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  date TEXT NOT NULL,
+  start TEXT NOT NULL,
+  end TEXT NOT NULL,
+  litres REAL NOT NULL,
+  price REAL NOT NULL
+);
+
+CREATE TABLE payments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  resident_id INTEGER NOT NULL REFERENCES residents(id),
+  date TEXT NOT NULL,
+  amount REAL NOT NULL,
+  method TEXT NOT NULL
+);
+
+CREATE TABLE settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  fuel REAL NOT NULL DEFAULT 62,
+  capacity REAL NOT NULL DEFAULT 100,
+  fuel_price REAL NOT NULL DEFAULT 115
+);
+
+CREATE TABLE login_attempts (
+  ip TEXT PRIMARY KEY,
+  failures INTEGER NOT NULL DEFAULT 0,
+  blocked_until INTEGER NOT NULL DEFAULT 0
+);
+
+INSERT INTO settings (id, fuel, capacity, fuel_price) VALUES (1, 62, 100, 115);
