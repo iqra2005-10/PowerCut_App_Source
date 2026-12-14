@@ -1,3 +1,4 @@
+
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
@@ -8,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.LocalTime;
+import java.time.YearMonth;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -104,8 +106,13 @@ public class PowerCutServer {
             case "/api/residents/update" -> manager.updateResident(form);
             case "/api/outages" -> manager.addOutage(form);
             case "/api/runs" -> manager.addRun(form);
+            case "/api/runs/update" -> manager.updateRun(form);
             case "/api/payments" -> manager.addPayment(form);
+            case "/api/payments/delete" -> manager.deletePayment(form);
+            case "/api/meter-readings" -> manager.saveMeterReading(form);
             case "/api/fuel" -> manager.addFuel(form);
+            case "/api/fuel/update" -> manager.updateFuel(form);
+            case "/api/maintenance" -> manager.addMaintenance(form);
             default -> {
                 sendJson(exchange, 404, "{\"error\":\"API endpoint not found.\"}");
                 return;
@@ -183,6 +190,16 @@ public class PowerCutServer {
         return value;
     }
 
+    private static double nonNegative(Map<String, String> form, String key, String label) {
+        try {
+            double value = Double.parseDouble(required(form, key, label));
+            if (!Double.isFinite(value) || value < 0) throw new NumberFormatException();
+            return value;
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException(label + " must be zero or greater.");
+        }
+    }
+
     private static double positive(Map<String, String> form, String key, String label) {
         try {
             double value = Double.parseDouble(required(form, key, label));
@@ -214,35 +231,103 @@ public class PowerCutServer {
         return unb64(cells[index]);
     }
 
-    private static final class Resident {
-        private final long id;
+    /** Shared model base. Subclasses provide their own JSON representation. */
+    private abstract static class BuildingRecord {
+        final long id;
+
+        BuildingRecord(long id) { this.id = id; }
+
+        abstract String json();
+    }
+
+    private static final class Resident extends BuildingRecord {
         private final String name;
         private final String unit;
         private final String phone;
         private final String status;
         Resident(long id, String name, String unit, String phone, String status) {
-            this.id = id; this.name = name; this.unit = unit; this.phone = phone; this.status = status;
+            super(id); this.name = name; this.unit = unit; this.phone = phone; this.status = status;
         }
-        String json() { return "{\"id\":" + id + ",\"name\":" + quote(name) + ",\"unit\":" + quote(unit) + ",\"phone\":" + quote(phone) + ",\"status\":" + quote(status) + "}"; }
+        @Override String json() { return "{\"id\":" + id + ",\"name\":" + quote(name) + ",\"unit\":" + quote(unit) + ",\"phone\":" + quote(phone) + ",\"status\":" + quote(status) + "}"; }
     }
 
-    private static final class Outage {
-        private final long id; private final String date; private final String off; private final String back; private final boolean generator;
-        Outage(long id, String date, String off, String back, boolean generator) { this.id=id; this.date=date; this.off=off; this.back=back; this.generator=generator; }
-        String json() { return "{\"id\":"+id+",\"date\":"+quote(date)+",\"off\":"+quote(off)+",\"back\":"+quote(back)+",\"generator\":"+generator+"}"; }
+    private static final class Outage extends BuildingRecord {
+        private final String date; private final String off; private final String back; private final boolean generator;
+        Outage(long id, String date, String off, String back, boolean generator) { super(id); this.date=date; this.off=off; this.back=back; this.generator=generator; }
+        @Override String json() { return "{\"id\":"+id+",\"date\":"+quote(date)+",\"off\":"+quote(off)+",\"back\":"+quote(back)+",\"generator\":"+generator+"}"; }
     }
 
-    private static final class GeneratorRun {
-        private final long id; private final String date; private final String start; private final String end; private final double litres; private final double price;
-        GeneratorRun(long id, String date, String start, String end, double litres, double price) { this.id=id; this.date=date; this.start=start; this.end=end; this.litres=litres; this.price=price; }
+    private static final class GeneratorRun extends BuildingRecord {
+        private final String date; private final String start; private final String end; private final double litres; private final double price;
+        GeneratorRun(long id, String date, String start, String end, double litres, double price) { super(id); this.date=date; this.start=start; this.end=end; this.litres=litres; this.price=price; }
         long minutes() { return minutesBetween(start, end); }
-        String json() { return "{\"id\":"+id+",\"date\":"+quote(date)+",\"start\":"+quote(start)+",\"end\":"+quote(end)+",\"litres\":"+litres+",\"price\":"+price+"}"; }
+        @Override String json() { return "{\"id\":"+id+",\"date\":"+quote(date)+",\"start\":"+quote(start)+",\"end\":"+quote(end)+",\"litres\":"+litres+",\"price\":"+price+"}"; }
     }
 
-    private static final class Payment {
-        private final long id; private final long residentId; private final String date; private final double amount; private final String method;
-        Payment(long id, long residentId, String date, double amount, String method) { this.id=id; this.residentId=residentId; this.date=date; this.amount=amount; this.method=method; }
-        String json() { return "{\"id\":"+id+",\"residentId\":"+residentId+",\"date\":"+quote(date)+",\"amount\":"+amount+",\"method\":"+quote(method)+"}"; }
+    private static final class FuelEntry extends BuildingRecord {
+        private final String date;
+        private final double litres;
+        private final double price;
+
+        FuelEntry(long id, String date, double litres, double price) {
+            super(id); this.date = date; this.litres = litres; this.price = price;
+        }
+
+        @Override String json() {
+            return "{\"id\":" + id + ",\"date\":" + quote(date) + ",\"litres\":" + litres + ",\"price\":" + price + "}";
+        }
+    }
+
+    private static final class MeterReading extends BuildingRecord {
+        private final long residentId;
+        private final String month;
+        private final double previousReading;
+        private final double currentReading;
+
+        MeterReading(long id, long residentId, String month, double previousReading, double currentReading) {
+            super(id);
+            this.residentId = residentId;
+            this.month = month;
+            this.previousReading = previousReading;
+            this.currentReading = currentReading;
+        }
+
+        double unitsUsed() { return currentReading - previousReading; }
+
+        @Override String json() {
+            return "{\"id\":" + id + ",\"residentId\":" + residentId + ",\"month\":" + quote(month)
+                + ",\"previousReading\":" + previousReading + ",\"currentReading\":" + currentReading
+                + ",\"unitsUsed\":" + unitsUsed() + "}";
+        }
+    }
+
+    private static final class MaintenanceRecord extends BuildingRecord {
+        private final String date;
+        private final String work;
+        private final double cost;
+        private final String nextDate;
+        private final String notes;
+
+        MaintenanceRecord(long id, String date, String work, double cost, String nextDate, String notes) {
+            super(id);
+            this.date = date;
+            this.work = work;
+            this.cost = cost;
+            this.nextDate = nextDate;
+            this.notes = notes;
+        }
+
+        @Override String json() {
+            return "{\"id\":" + id + ",\"date\":" + quote(date) + ",\"work\":" + quote(work)
+                + ",\"cost\":" + cost + ",\"nextDate\":" + quote(nextDate)
+                + ",\"notes\":" + quote(notes) + "}";
+        }
+    }
+
+    private static final class Payment extends BuildingRecord {
+        private final long residentId; private final String date; private final double amount; private final String method;
+        Payment(long id, long residentId, String date, double amount, String method) { super(id); this.residentId=residentId; this.date=date; this.amount=amount; this.method=method; }
+        @Override String json() { return "{\"id\":"+id+",\"residentId\":"+residentId+",\"date\":"+quote(date)+",\"amount\":"+amount+",\"method\":"+quote(method)+"}"; }
     }
 
     private static long minutesBetween(String start, String end) {
@@ -257,7 +342,10 @@ public class PowerCutServer {
         private final List<Resident> residents = new ArrayList<>();
         private final List<Outage> outages = new ArrayList<>();
         private final List<GeneratorRun> runs = new ArrayList<>();
+        private final List<FuelEntry> fuelEntries = new ArrayList<>();
         private final List<Payment> payments = new ArrayList<>();
+        private final List<MeterReading> meterReadings = new ArrayList<>();
+        private final List<MaintenanceRecord> maintenanceRecords = new ArrayList<>();
         private double fuel = 62, capacity = 100, fuelPrice = 115;
 
         Manager(Path folder) throws IOException { this.folder=folder; Files.createDirectories(folder); load(); }
@@ -273,6 +361,12 @@ public class PowerCutServer {
             if(Files.exists(runFile)) for(String line:Files.readAllLines(runFile)){String[] c=cells(line);if(c.length>=6)runs.add(new GeneratorRun(Long.parseLong(c[0]),decode(c,1),decode(c,2),decode(c,3),Double.parseDouble(c[4]),Double.parseDouble(c[5])));}
             Path paymentFile=folder.resolve("payments.csv");
             if(Files.exists(paymentFile)) for(String line:Files.readAllLines(paymentFile)){String[] c=cells(line);if(c.length>=5)payments.add(new Payment(Long.parseLong(c[0]),Long.parseLong(c[1]),decode(c,2),Double.parseDouble(c[3]),decode(c,4)));}
+            Path fuelFile=folder.resolve("fuel.csv");
+            if(Files.exists(fuelFile)) for(String line:Files.readAllLines(fuelFile)){String[] c=cells(line);if(c.length>=4)fuelEntries.add(new FuelEntry(Long.parseLong(c[0]),decode(c,1),Double.parseDouble(c[2]),Double.parseDouble(c[3])));}
+            Path meterFile=folder.resolve("meter-readings.csv");
+            if(Files.exists(meterFile)) for(String line:Files.readAllLines(meterFile)){String[] c=cells(line);if(c.length>=5)meterReadings.add(new MeterReading(Long.parseLong(c[0]),Long.parseLong(c[1]),c[2],Double.parseDouble(c[3]),Double.parseDouble(c[4])));}
+            Path maintenanceFile=folder.resolve("maintenance.csv");
+            if(Files.exists(maintenanceFile)) for(String line:Files.readAllLines(maintenanceFile)){String[] c=cells(line);if(c.length>=6)maintenanceRecords.add(new MaintenanceRecord(Long.parseLong(c[0]),decode(c,1),decode(c,2),Double.parseDouble(c[3]),decode(c,4),decode(c,5)));}
             Path settings=folder.resolve("settings.csv");
             if(Files.exists(settings)){String[] c=cells(Files.readString(settings).trim());if(c.length>=3){fuel=Double.parseDouble(c[0]);capacity=Double.parseDouble(c[1]);fuelPrice=Double.parseDouble(c[2]);}}
         }
@@ -347,6 +441,59 @@ public class PowerCutServer {
             runs.add(new GeneratorRun(nextId(),date,start,end,litres,price)); fuel-=litres; fuelPrice=price; saveAll();
         }
 
+        synchronized void updateRun(Map<String,String> form) throws IOException {
+            long id;
+            try { id=Long.parseLong(required(form,"id","Generator run")); }
+            catch(NumberFormatException ex) { throw new IllegalArgumentException("Choose a valid generator record."); }
+            int index=-1;
+            for(int i=0;i<runs.size();i++) if(runs.get(i).id==id){index=i;break;}
+            if(index<0) throw new IllegalArgumentException("Generator record not found.");
+
+            GeneratorRun old=runs.get(index);
+            String date=required(form,"date","Date"), start=required(form,"start","Start time"), end=required(form,"end","End time");
+            LocalDate.parse(date); LocalTime.parse(start); LocalTime.parse(end);
+            double litres=positive(form,"litres","Fuel used"), price=positive(form,"price","Price per litre");
+            double correctedFuel=fuel+old.litres-litres;
+            if(correctedFuel<0) throw new IllegalArgumentException("The updated run would use more fuel than is available in the tank.");
+            fuel=Math.min(capacity,correctedFuel);
+            runs.set(index,new GeneratorRun(id,date,start,end,litres,price));
+            saveAll();
+        }
+
+        synchronized void saveMeterReading(Map<String,String> form) throws IOException {
+            long residentId;
+            try { residentId=Long.parseLong(required(form,"residentId","Resident")); }
+            catch(NumberFormatException ex) { throw new IllegalArgumentException("Choose a valid resident."); }
+            if(residents.stream().noneMatch(r->r.id==residentId)) throw new IllegalArgumentException("Resident not found.");
+            String month=required(form,"month","Billing month");
+            YearMonth.parse(month);
+            double previous=nonNegative(form,"previousReading","Previous meter reading");
+            double current=nonNegative(form,"currentReading","Current meter reading");
+            if(current<previous) throw new IllegalArgumentException("Current meter reading cannot be lower than the previous reading.");
+
+            int index=-1;
+            for(int i=0;i<meterReadings.size();i++) {
+                MeterReading saved=meterReadings.get(i);
+                if(saved.residentId==residentId && saved.month.equals(month)){index=i;break;}
+            }
+            long id=index>=0?meterReadings.get(index).id:nextId();
+            MeterReading reading=new MeterReading(id,residentId,month,previous,current);
+            if(index>=0) meterReadings.set(index,reading); else meterReadings.add(reading);
+            saveAll();
+        }
+
+        synchronized void addMaintenance(Map<String,String> form) throws IOException {
+            String date = required(form, "date", "Service date");
+            LocalDate.parse(date);
+            String work = required(form, "work", "Maintenance or repair");
+            double cost = nonNegative(form, "cost", "Service cost");
+            String nextDate = text(form, "nextDate");
+            if (!nextDate.isBlank()) LocalDate.parse(nextDate);
+            String notes = text(form, "notes");
+            maintenanceRecords.add(new MaintenanceRecord(nextId(), date, work, cost, nextDate, notes));
+            saveAll();
+        }
+
         synchronized void addPayment(Map<String,String> form) throws IOException {
             long residentId;
             try { residentId=Long.parseLong(required(form,"residentId","Resident")); } catch(NumberFormatException ex){throw new IllegalArgumentException("Choose a valid resident.");}
@@ -356,9 +503,46 @@ public class PowerCutServer {
             payments.add(new Payment(nextId(),residentId,date,amount,required(form,"method","Payment method"))); saveAll();
         }
 
+        synchronized void deletePayment(Map<String,String> form) throws IOException {
+            long id;
+            try { id=Long.parseLong(required(form,"id","Payment record")); }
+            catch(NumberFormatException ex) { throw new IllegalArgumentException("Choose a valid payment record."); }
+            boolean removed=payments.removeIf(payment -> payment.id==id);
+            if(!removed) throw new IllegalArgumentException("Payment record not found.");
+            saveAll();
+        }
+
         synchronized void addFuel(Map<String,String> form) throws IOException {
-            fuel=Math.min(capacity,fuel+positive(form,"litres","Fuel added"));
-            fuelPrice=positive(form,"price","Price per litre"); saveAll();
+            String date=text(form,"date");
+            if(date.isBlank()) date=LocalDate.now().toString();
+            LocalDate.parse(date);
+            double litres=positive(form,"litres","Fuel added");
+            double price=positive(form,"price","Price per litre");
+            fuel=Math.min(capacity,fuel+litres);
+            fuelPrice=price;
+            fuelEntries.add(new FuelEntry(nextId(),date,litres,price));
+            saveAll();
+        }
+
+        synchronized void updateFuel(Map<String,String> form) throws IOException {
+            long id;
+            try { id=Long.parseLong(required(form,"id","Fuel entry")); }
+            catch(NumberFormatException ex) { throw new IllegalArgumentException("Choose a valid fuel record."); }
+            int index=-1;
+            for(int i=0;i<fuelEntries.size();i++) if(fuelEntries.get(i).id==id){index=i;break;}
+            if(index<0) throw new IllegalArgumentException("Fuel record not found.");
+
+            FuelEntry old=fuelEntries.get(index);
+            String date=required(form,"date","Date");
+            LocalDate.parse(date);
+            double litres=positive(form,"litres","Fuel added");
+            double price=positive(form,"price","Price per litre");
+            double correctedFuel=fuel+litres-old.litres;
+            if(correctedFuel<0) throw new IllegalArgumentException("The updated fuel record would make the tank balance negative.");
+            fuel=Math.min(capacity,correctedFuel);
+            fuelEntries.set(index,new FuelEntry(id,date,litres,price));
+            if(index==fuelEntries.size()-1) fuelPrice=price;
+            saveAll();
         }
 
         private long nextId() { return System.currentTimeMillis(); }
@@ -370,19 +554,32 @@ public class PowerCutServer {
         private double unpaid() { return residents.stream().filter(r->r.status.equals("Active")).mapToDouble(r->Math.max(0,share()-paidBy(r.id))).sum(); }
         private long runMinutes() { return runs.stream().mapToLong(GeneratorRun::minutes).sum(); }
 
+        /** Uses the abstract parent type; each subclass's overridden json() runs at runtime. */
+        private List<String> recordJson(List<? extends BuildingRecord> records) {
+            return records.stream().map(BuildingRecord::json).toList();
+        }
+
         synchronized String stateJson() {
-            return "{\"residents\":"+array(residents.stream().map(Resident::json).toList())+
-                ",\"outages\":"+array(outages.stream().map(Outage::json).toList())+
-                ",\"runs\":"+array(runs.stream().map(GeneratorRun::json).toList())+
-                ",\"payments\":"+array(payments.stream().map(Payment::json).toList())+
+            return "{\"residents\":"+array(recordJson(residents))+
+                ",\"outages\":"+array(recordJson(outages))+
+                ",\"runs\":"+array(recordJson(runs))+
+                ",\"fuelEntries\":"+array(recordJson(fuelEntries))+
+                ",\"meterReadings\":"+array(recordJson(meterReadings))+
+                ",\"maintenanceRecords\":"+array(recordJson(maintenanceRecords))+
+                ",\"payments\":"+array(recordJson(payments))+
                 ",\"fuel\":"+fuel+",\"fuelCapacity\":"+capacity+",\"fuelPrice\":"+fuelPrice+
                 ",\"summary\":{\"totalCost\":"+totalCost()+",\"share\":"+share()+",\"unpaid\":"+unpaid()+",\"totalPaid\":"+totalPaid()+",\"fuelUsed\":"+totalFuelUsed()+",\"runMinutes\":"+runMinutes()+"}}";
         }
 
         synchronized String activeMembersJson() {
+            double monthlyShare = share();
             List<String> active = residents.stream()
                 .filter(r -> r.status.equalsIgnoreCase("Active"))
-                .map(r -> "{\"id\":" + r.id + ",\"name\":" + quote(r.name) + "}")
+                .map(r -> {
+                    String paymentStatus = paidBy(r.id) >= monthlyShare ? "Paid" : "Due";
+                    return "{\"id\":" + r.id + ",\"name\":" + quote(r.name)
+                        + ",\"paymentStatus\":" + quote(paymentStatus) + "}";
+                })
                 .toList();
             return array(active);
         }
@@ -393,10 +590,16 @@ public class PowerCutServer {
             List<String> r=new ArrayList<>(); for(Resident x:residents)r.add(x.id+","+safeCell(x.name)+","+safeCell(x.unit)+","+safeCell(x.phone)+","+safeCell(x.status));
             List<String> o=new ArrayList<>(); for(Outage x:outages)o.add(x.id+","+safeCell(x.date)+","+safeCell(x.off)+","+safeCell(x.back)+","+x.generator);
             List<String> g=new ArrayList<>(); for(GeneratorRun x:runs)g.add(x.id+","+safeCell(x.date)+","+safeCell(x.start)+","+safeCell(x.end)+","+x.litres+","+x.price);
+            List<String> f=new ArrayList<>(); for(FuelEntry x:fuelEntries)f.add(x.id+","+safeCell(x.date)+","+x.litres+","+x.price);
+            List<String> m=new ArrayList<>(); for(MeterReading x:meterReadings)m.add(x.id+","+x.residentId+","+x.month+","+x.previousReading+","+x.currentReading);
+            List<String> a=new ArrayList<>(); for(MaintenanceRecord x:maintenanceRecords)a.add(x.id+","+safeCell(x.date)+","+safeCell(x.work)+","+x.cost+","+safeCell(x.nextDate)+","+safeCell(x.notes));
             List<String> p=new ArrayList<>(); for(Payment x:payments)p.add(x.id+","+x.residentId+","+safeCell(x.date)+","+x.amount+","+safeCell(x.method));
             Files.write(folder.resolve("residents.csv"),r,StandardCharsets.UTF_8);
             Files.write(folder.resolve("outages.csv"),o,StandardCharsets.UTF_8);
             Files.write(folder.resolve("runs.csv"),g,StandardCharsets.UTF_8);
+            Files.write(folder.resolve("fuel.csv"),f,StandardCharsets.UTF_8);
+            Files.write(folder.resolve("meter-readings.csv"),m,StandardCharsets.UTF_8);
+            Files.write(folder.resolve("maintenance.csv"),a,StandardCharsets.UTF_8);
             Files.write(folder.resolve("payments.csv"),p,StandardCharsets.UTF_8);
             Files.writeString(folder.resolve("settings.csv"),fuel+","+capacity+","+fuelPrice,StandardCharsets.UTF_8);
         }
